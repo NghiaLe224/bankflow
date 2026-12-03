@@ -1,3 +1,4 @@
+
 package com.bankflow.payment.service;
 
 import com.bankflow.common.exception.TransientProviderException;
@@ -13,6 +14,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
 import java.math.BigDecimal;
@@ -22,6 +24,9 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 @SpringBootTest
+@DirtiesContext(
+        classMode = DirtiesContext.ClassMode.AFTER_EACH_TEST_METHOD
+)
 class PaymentReconciliationServiceIntegrationTest {
 
     @Autowired
@@ -63,10 +68,14 @@ class PaymentReconciliationServiceIntegrationTest {
         return paymentId;
     }
 
+    // TEST 1 — Verify Spring Bean registration.
+
     @Test
     void reconciliationService_shouldBeRegisteredAsSpringBean() {
         assertNotNull(reconciliationService);
     }
+
+    // TEST 2 — UNKNOWN -> SUCCESS persists to PostgreSQL.
 
     @Test
     void unknownPayment_providerSuccess_shouldPersistSuccess() {
@@ -94,17 +103,17 @@ class PaymentReconciliationServiceIntegrationTest {
                 .orElseThrow();
 
         assertEquals(PaymentStatus.SUCCESS, after.getStatus());
-
         assertEquals(
                 success.providerReference(),
                 after.getProviderReference()
         );
-
         assertEquals(2L, after.getVersion());
 
-        verify(provider, never()).charge(any());
         verify(provider, times(1)).getStatus(merchantRef);
+        verify(provider, never()).charge(any());
     }
+
+    // TEST 3 — UNKNOWN -> FAILED persists to PostgreSQL.
 
     @Test
     void unknownPayment_providerFailed_shouldPersistFailure() {
@@ -126,17 +135,17 @@ class PaymentReconciliationServiceIntegrationTest {
                 .orElseThrow();
 
         assertEquals(PaymentStatus.FAILED, after.getStatus());
-
         assertEquals(
                 failed.providerReference(),
                 after.getProviderReference()
         );
-
         assertEquals(2L, after.getVersion());
 
-        verify(provider, never()).charge(any());
         verify(provider, times(1)).getStatus(merchantRef);
+        verify(provider, never()).charge(any());
     }
+
+    // TEST 4 — Provider PENDING, payment remains UNKNOWN.
 
     @Test
     void unknownPayment_providerPending_shouldRemainUnknown() {
@@ -161,9 +170,12 @@ class PaymentReconciliationServiceIntegrationTest {
         assertEquals(1L, after.getVersion());
         assertNull(after.getProviderReference());
 
-        verify(provider, never()).charge(any());
         verify(provider, times(1)).getStatus(merchantRef);
+        verify(provider, never()).charge(any());
     }
+
+    // TEST 5 — Unexpected provider exception propagates.
+    // Database must remain unchanged.
 
     @Test
     void providerLookupFailure_shouldKeepUnknownInDatabase() {
@@ -171,13 +183,18 @@ class PaymentReconciliationServiceIntegrationTest {
 
         createUnknownPayment(merchantRef);
 
-        when(provider.getStatus(merchantRef))
-                .thenThrow(new RuntimeException("Temporary outage"));
+        RuntimeException failure =
+                new RuntimeException("Temporary outage");
 
-        assertThrows(
+        when(provider.getStatus(merchantRef))
+                .thenThrow(failure);
+
+        RuntimeException actual = assertThrows(
                 RuntimeException.class,
                 () -> reconciliationService.reconcile(paymentId)
         );
+
+        assertSame(failure, actual);
 
         PaymentEntity after = paymentRepository.findById(paymentId)
                 .orElseThrow();
@@ -186,14 +203,16 @@ class PaymentReconciliationServiceIntegrationTest {
         assertEquals(1L, after.getVersion());
         assertNull(after.getProviderReference());
 
-        verify(provider, never()).charge(any());
         verify(provider, times(1)).getStatus(merchantRef);
+        verify(provider, never()).charge(any());
     }
 
+    // TEST 6 — Two transient failures followed by SUCCESS.
 
     @Test
     void transientFailures_thenSuccess_shouldPersistSuccessOnlyOnce() {
         String merchantRef = "PAY-" + UUID.randomUUID();
+
         createUnknownPayment(merchantRef);
 
         ProviderPaymentResult success = new ProviderPaymentResult(
@@ -202,8 +221,12 @@ class PaymentReconciliationServiceIntegrationTest {
         );
 
         when(provider.getStatus(merchantRef))
-                .thenThrow(new TransientProviderException("503 - first"))
-                .thenThrow(new TransientProviderException("503 - second"))
+                .thenThrow(
+                        new TransientProviderException("503 - first")
+                )
+                .thenThrow(
+                        new TransientProviderException("503 - second")
+                )
                 .thenReturn(success);
 
         reconciliationService.reconcile(paymentId);
@@ -212,25 +235,32 @@ class PaymentReconciliationServiceIntegrationTest {
                 .orElseThrow();
 
         assertEquals(PaymentStatus.SUCCESS, after.getStatus());
-        assertEquals(success.providerReference(),
-                after.getProviderReference());
-
+        assertEquals(
+                success.providerReference(),
+                after.getProviderReference()
+        );
         assertEquals(2L, after.getVersion());
 
         verify(provider, times(3)).getStatus(merchantRef);
         verify(provider, never()).charge(any());
     }
 
+    // TEST 7 — Retry exhausted, payment stays UNKNOWN.
+
     @Test
     void exhaustedRetries_shouldKeepUnknownInDatabase() {
         String merchantRef = "PAY-" + UUID.randomUUID();
+
         createUnknownPayment(merchantRef);
 
         when(provider.getStatus(merchantRef))
-                .thenThrow(new TransientProviderException("503"));
+                .thenThrow(
+                        new TransientProviderException("503")
+                );
 
-        assertThrows(
-                TransientProviderException.class,
+        // Reconciliation catches transient failures.
+        // Payment remains UNKNOWN for a later retry.
+        assertDoesNotThrow(
                 () -> reconciliationService.reconcile(paymentId)
         );
 
@@ -244,5 +274,4 @@ class PaymentReconciliationServiceIntegrationTest {
         verify(provider, times(3)).getStatus(merchantRef);
         verify(provider, never()).charge(any());
     }
-
 }

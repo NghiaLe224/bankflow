@@ -1,52 +1,76 @@
+
 package com.bankflow.payment.service;
 
+import com.bankflow.common.exception.CircuitBreakerOpenException;
 import com.bankflow.common.exception.PaymentNotFoundException;
 import com.bankflow.common.exception.TransientProviderException;
 import com.bankflow.payment.domain.PaymentStatus;
+import com.bankflow.payment.domain.RecoveryOutcome;
 import com.bankflow.payment.entity.PaymentEntity;
-import com.bankflow.payment.provider.PaymentProvider;
 import com.bankflow.payment.provider.ProviderPaymentResult;
 import com.bankflow.payment.provider.ProviderPaymentStatus;
 import com.bankflow.payment.repository.PaymentRepository;
-import com.bankflow.payment.resilience.RetryExecutor;
+import com.bankflow.payment.resilience.ResilientPaymentStatusClient;
 import org.springframework.stereotype.Service;
+
+import java.util.Objects;
 
 @Service
 public class PaymentReconciliationService {
-    private final PaymentProvider paymentProvider;
+
     private final PaymentRepository paymentRepository;
     private final PaymentResultService paymentResultService;
-    private final RetryExecutor retryExecutor;
+    private final ResilientPaymentStatusClient statusClient;
 
     public PaymentReconciliationService(
-            PaymentProvider paymentProvider, PaymentRepository paymentRepository, PaymentResultService paymentResultService,
-            RetryExecutor retryExecutor
+            PaymentRepository paymentRepository,
+            PaymentResultService paymentResultService,
+            ResilientPaymentStatusClient statusClient
     ) {
-        this.paymentProvider = paymentProvider;
-        this.paymentRepository = paymentRepository;
-        this.paymentResultService = paymentResultService;
-        this.retryExecutor = retryExecutor;
+        this.paymentRepository =
+                Objects.requireNonNull(paymentRepository);
+
+        this.paymentResultService =
+                Objects.requireNonNull(paymentResultService);
+
+        this.statusClient =
+                Objects.requireNonNull(statusClient);
     }
 
-    public void reconcile(Long paymentId) {
-        PaymentEntity payment = paymentRepository.findById(paymentId)
-                .orElseThrow(() -> new PaymentNotFoundException("Payment with id: " + paymentId + " not found"));
+    public RecoveryOutcome reconcile(Long paymentId) {
 
-        if(payment.getStatus() != PaymentStatus.UNKNOWN) {
-            return;
+        PaymentEntity payment = paymentRepository.findById(paymentId)
+                .orElseThrow(() -> new PaymentNotFoundException(
+                        "Payment with id: " + paymentId + " not found"
+                ));
+
+        if (payment.getStatus() != PaymentStatus.UNKNOWN) {
+            return RecoveryOutcome.SKIPPED;
         }
-        ProviderPaymentResult providerPaymentResult = retryExecutor.execute(
-                () -> paymentProvider.getStatus(payment.getMerchantReference()),
-                exception -> exception instanceof TransientProviderException
-        );
-        if (providerPaymentResult == null || providerPaymentResult.status() == null) {
+
+        ProviderPaymentResult result;
+
+        try {
+            result = statusClient.getStatus(
+                    payment.getMerchantReference()
+            );
+        } catch (CircuitBreakerOpenException | TransientProviderException e) {
+            return RecoveryOutcome.DEFERRED;
+        }
+
+        if (result == null || result.status() == null) {
             throw new IllegalStateException(
                     "Provider returned an invalid status response"
             );
         }
-        if(providerPaymentResult.status() == ProviderPaymentStatus.SUCCESS || providerPaymentResult.status() == ProviderPaymentStatus.FAILED) {
-            paymentResultService.applyResult(paymentId, providerPaymentResult);
+
+        if (result.status() == ProviderPaymentStatus.SUCCESS
+                || result.status() == ProviderPaymentStatus.FAILED) {
+
+            paymentResultService.applyResult(paymentId, result);
+            return RecoveryOutcome.RESOLVED;
         }
 
+        return RecoveryOutcome.UNRESOLVED;
     }
 }

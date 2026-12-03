@@ -5,8 +5,11 @@ import com.bankflow.payment.provider.ProviderPaymentResult;
 import com.bankflow.payment.provider.ProviderPaymentStatus;
 import com.bankflow.transfer.enums.Currency;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -291,5 +294,224 @@ class PaymentEntityTest {
         assertEquals(PaymentStatus.PENDING, payment.getStatus());
         assertNull(payment.getProviderReference());
     }
+
+    @Test
+    void earlierRetryTime_shouldRejectWithoutMutatingState() {
+        PaymentEntity payment = PaymentEntity.createPending(
+                new BigDecimal("100000.00"),
+                Currency.VND,
+                "PAY-RECOVERY-001"
+        );
+
+        payment.markUnknown();
+
+        Instant firstRetryTime =
+                Instant.parse("2026-12-02T10:10:00Z");
+
+        Instant originalRetryTime =
+                Instant.parse("2026-12-02T10:30:00Z");
+
+        payment.recordUnresolvedRecovery(firstRetryTime);
+        payment.recordUnresolvedRecovery(originalRetryTime);
+
+        assertEquals(2, payment.getRecoveryAttempts());
+        assertEquals(originalRetryTime, payment.getNextRetryAt());
+
+        Instant invalidRetryTime =
+                Instant.parse("2026-12-02T10:20:00Z");
+
+        IllegalArgumentException exception = assertThrows(
+                IllegalArgumentException.class,
+                () -> payment.recordUnresolvedRecovery(invalidRetryTime)
+        );
+
+        assertEquals(
+                "New retry time cannot be earlier than current schedule",
+                exception.getMessage()
+        );
+
+        assertEquals(2, payment.getRecoveryAttempts());
+        assertEquals(originalRetryTime, payment.getNextRetryAt());
+        assertEquals(PaymentStatus.UNKNOWN, payment.getStatus());
+    }
+
+
+    private PaymentEntity newRecoveryTestPayment() {
+        return PaymentEntity.createPending(
+                new BigDecimal("100000.00"),
+                Currency.VND,
+                "PAY-RECOVERY-" + UUID.randomUUID()
+        );
+    }
+
+    private PaymentEntity newUnknownRecoveryTestPayment() {
+        PaymentEntity payment = newRecoveryTestPayment();
+        payment.markUnknown();
+        return payment;
+    }
+
+    @Test
+    void firstRecoverySchedule_shouldSetTimeWithoutIncrementingAttempts() {
+        PaymentEntity payment = newUnknownRecoveryTestPayment();
+
+        Instant retryTime =
+                Instant.parse("2026-12-02T10:10:00Z");
+
+        assertNull(payment.getNextRetryAt());
+        assertEquals(0, payment.getRecoveryAttempts());
+
+        payment.scheduleNextRecovery(retryTime);
+
+        assertEquals(retryTime, payment.getNextRetryAt());
+        assertEquals(0, payment.getRecoveryAttempts());
+        assertEquals(PaymentStatus.UNKNOWN, payment.getStatus());
+    }
+
+    @Test
+    void laterRetryTime_shouldReplaceCurrentSchedule() {
+        PaymentEntity payment = newUnknownRecoveryTestPayment();
+
+        Instant firstTime =
+                Instant.parse("2026-12-02T10:10:00Z");
+
+        Instant laterTime =
+                Instant.parse("2026-12-02T10:30:00Z");
+
+        payment.scheduleNextRecovery(firstTime);
+
+        payment.scheduleNextRecovery(laterTime);
+
+        assertEquals(laterTime, payment.getNextRetryAt());
+        assertEquals(0, payment.getRecoveryAttempts());
+    }
+
+    @Test
+    void sameRetryTime_shouldBeAccepted() {
+        PaymentEntity payment = newUnknownRecoveryTestPayment();
+
+        Instant retryTime =
+                Instant.parse("2026-12-02T10:10:00Z");
+
+        payment.recordUnresolvedRecovery(retryTime);
+
+        payment.recordUnresolvedRecovery(retryTime);
+
+        assertEquals(retryTime, payment.getNextRetryAt());
+        assertEquals(2, payment.getRecoveryAttempts());
+    }
+
+    @Test
+    void nullRetryTime_shouldRejectWithoutMutatingState() {
+        PaymentEntity payment = newUnknownRecoveryTestPayment();
+
+        Instant originalTime =
+                Instant.parse("2026-12-02T10:10:00Z");
+
+        payment.recordUnresolvedRecovery(originalTime);
+
+        assertThrows(
+                NullPointerException.class,
+                () -> payment.recordUnresolvedRecovery(null)
+        );
+
+        assertEquals(originalTime, payment.getNextRetryAt());
+        assertEquals(1, payment.getRecoveryAttempts());
+        assertEquals(PaymentStatus.UNKNOWN, payment.getStatus());
+    }
+
+    @Test
+    void pendingPayment_shouldRejectRecoveryWithoutMutatingState() {
+        PaymentEntity payment = newRecoveryTestPayment();
+
+        Instant retryTime =
+                Instant.parse("2026-12-02T10:10:00Z");
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> payment.recordUnresolvedRecovery(retryTime)
+        );
+
+        assertEquals(PaymentStatus.PENDING, payment.getStatus());
+        assertNull(payment.getNextRetryAt());
+        assertEquals(0, payment.getRecoveryAttempts());
+    }
+
+    @Test
+    void successPayment_shouldRejectRecoveryWithoutMutatingState() {
+        PaymentEntity payment = newRecoveryTestPayment();
+
+        payment.applyProviderResult(
+                new ProviderPaymentResult(
+                        "PROVIDER-RECOVERY-SUCCESS",
+                        ProviderPaymentStatus.SUCCESS
+                )
+        );
+
+        Instant retryTime =
+                Instant.parse("2026-12-02T10:10:00Z");
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> payment.recordUnresolvedRecovery(retryTime)
+        );
+
+        assertEquals(PaymentStatus.SUCCESS, payment.getStatus());
+        assertNull(payment.getNextRetryAt());
+        assertEquals(0, payment.getRecoveryAttempts());
+    }
+
+    @Test
+    void failedPayment_shouldRejectRecoveryWithoutMutatingState() {
+        PaymentEntity payment = newRecoveryTestPayment();
+
+        payment.applyProviderResult(
+                new ProviderPaymentResult(
+                        "PROVIDER-RECOVERY-FAILED",
+                        ProviderPaymentStatus.FAILED
+                )
+        );
+
+        Instant retryTime =
+                Instant.parse("2026-12-02T10:10:00Z");
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> payment.recordUnresolvedRecovery(retryTime)
+        );
+
+        assertEquals(PaymentStatus.FAILED, payment.getStatus());
+        assertNull(payment.getNextRetryAt());
+        assertEquals(0, payment.getRecoveryAttempts());
+    }
+
+    @Test
+    void recoveryAttemptsOverflow_shouldRejectWithoutMutatingState() {
+        // Arrange
+        PaymentEntity payment = newUnknownRecoveryTestPayment();
+
+        Instant originalTime =
+                Instant.parse("2026-12-02T10:10:00Z");
+
+        Instant nextTime =
+                Instant.parse("2026-12-02T10:30:00Z");
+
+        payment.scheduleNextRecovery(originalTime);
+
+        ReflectionTestUtils.setField(
+                payment,
+                "recoveryAttempts",
+                Integer.MAX_VALUE
+        );
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> payment.recordUnresolvedRecovery(nextTime)
+        );
+
+        assertEquals(Integer.MAX_VALUE, payment.getRecoveryAttempts());
+        assertEquals(originalTime, payment.getNextRetryAt());
+        assertEquals(PaymentStatus.UNKNOWN, payment.getStatus());
+    }
+
 
 }
