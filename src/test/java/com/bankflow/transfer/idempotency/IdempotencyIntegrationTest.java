@@ -16,9 +16,12 @@ import com.bankflow.transfer.service.IdempotencyTransferService;
 import com.bankflow.transfer.service.TransferService;
 import com.bankflow.user.entity.UserEntity;
 import com.bankflow.user.repository.UserRepository;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -36,6 +39,12 @@ public class IdempotencyIntegrationTest {
     private TransferService transferService;
 
     @Autowired
+    private IdempotencyTransferService idempotencyTransferService;
+
+    @Autowired
+    private IdempotencyRecordRepository idempotencyRecordRepository;
+
+    @Autowired
     private LedgerEntryRepository ledgerEntryRepository;
 
     @Autowired
@@ -48,311 +57,549 @@ public class IdempotencyIntegrationTest {
     private AccountRepository accountRepository;
 
     @Autowired
-    private IdempotencyTransferService idempotencyTransferService;
-    @Autowired
-    private IdempotencyRecordRepository idempotencyRecordRepository;
+    private JdbcTemplate jdbcTemplate;
 
-    @Test
-    void duplicateRequest_withoutIdempotencyKey_shouldCreateTwoTransfers() {
-        String suffix = UUID.randomUUID().toString().substring(0, 8);
+    private UserEntity sender;
+    private UserEntity receiver;
 
-        UserEntity sender = userRepository.save(
-                new UserEntity("Idempotency Sender", "idempotency-sender-" + suffix + "@test.com")
+    private AccountEntity accountA;
+    private AccountEntity accountB;
+
+    private static final String IDEMPOTENCY_KEY = "abc123def456";
+
+    private static final BigDecimal SENDER_INITIAL_BALANCE =
+            new BigDecimal("5000000");
+
+    private static final BigDecimal RECEIVER_INITIAL_BALANCE =
+            new BigDecimal("1000000");
+
+    private static final BigDecimal TRANSFER_AMOUNT =
+            new BigDecimal("1000000");
+
+    @BeforeEach
+    void setUp() {
+
+        String suffix = UUID.randomUUID()
+                .toString()
+                .substring(0, 8);
+
+        sender = userRepository.save(
+                new UserEntity(
+                        "Idempotency Sender",
+                        "idempotency-sender-" + suffix + "@test.com"
+                )
         );
-        UserEntity receiver = userRepository.save(
-                new UserEntity("Idempotency Receiver", "idempotency-receiver-" + suffix + "@test.com")
+
+        receiver = userRepository.save(
+                new UserEntity(
+                        "Idempotency Receiver",
+                        "idempotency-receiver-" + suffix + "@test.com"
+                )
         );
 
-        AccountEntity accountA = accountRepository.save(
+        accountA = accountRepository.save(
                 new AccountEntity(
                         sender,
                         "IDEMP-SENDER-" + suffix,
-                        new BigDecimal("5000000"),
+                        SENDER_INITIAL_BALANCE,
                         AccountStatus.ACTIVE
                 )
         );
-        AccountEntity accountB = accountRepository.save(
+
+        accountB = accountRepository.save(
                 new AccountEntity(
                         receiver,
                         "IDEMP-RECEIVER-" + suffix,
-                        new BigDecimal("1000000"),
+                        RECEIVER_INITIAL_BALANCE,
                         AccountStatus.ACTIVE
                 )
         );
 
-        try {
-            SecurityContextHolder.getContext().setAuthentication(
-                    new UsernamePasswordAuthenticationToken(
-                            sender.getId().toString(),
-                            null,
-                            List.of(new SimpleGrantedAuthority("ROLE_USER"))
-                    )
-            );
-
-            CreateTransferRequest request = new CreateTransferRequest(
-                    accountA.getId(),
-                    accountB.getId(),
-                    new BigDecimal("1000000"),
-                    Currency.VND
-            );
-
-            Long transferId1 = transferService.createTransfer(request).id();
-            Long transferId2 = transferService.createTransfer(request).id();
-
-            assertNotEquals(transferId1, transferId2);
-
-            List<TransferEntity> transfers = transferRepository.findByFromAccount_Id(accountA.getId());
-            assertEquals(2, transfers.size());
-            List<Long> transferIds = transfers.stream().map(TransferEntity::getId).toList();
-            assertTrue(transferIds.containsAll(List.of(transferId1, transferId2)));
-
-            BigDecimal balanceA = accountRepository.findById(accountA.getId()).orElseThrow().getBalance();
-            BigDecimal balanceB = accountRepository.findById(accountB.getId()).orElseThrow().getBalance();
-
-            assertEquals(0, new BigDecimal("3000000").compareTo(balanceA));
-            assertEquals(0, new BigDecimal("3000000").compareTo(balanceB));
-            assertEquals(0, new BigDecimal("6000000").compareTo(balanceA.add(balanceB)));
-        } finally {
-            SecurityContextHolder.clearContext();
-
-            List<TransferEntity> transfers = transferRepository.findByFromAccount_Id(accountA.getId());
-            for (TransferEntity transfer : transfers) {
-                ledgerEntryRepository.deleteAll(
-                        ledgerEntryRepository.findByTransferId(transfer.getId())
+        SecurityContextHolder.getContext()
+                .setAuthentication(
+                        new UsernamePasswordAuthenticationToken(
+                                sender.getId().toString(),
+                                null,
+                                List.of(
+                                        new SimpleGrantedAuthority(
+                                                "ROLE_USER"
+                                        )
+                                )
+                        )
                 );
-            }
-            transferRepository.deleteAll(transfers);
-            accountRepository.deleteById(accountA.getId());
-            accountRepository.deleteById(accountB.getId());
-            userRepository.deleteById(sender.getId());
-            userRepository.deleteById(receiver.getId());
-        }
+    }
 
+    @Test
+    void duplicateRequest_withoutIdempotencyKey_shouldCreateTwoTransfers() {
+
+        CreateTransferRequest request =
+                createRequest(TRANSFER_AMOUNT);
+
+        Long firstTransferId =
+                transferService.createTransfer(request).id();
+
+        Long secondTransferId =
+                transferService.createTransfer(request).id();
+
+        assertNotNull(firstTransferId);
+        assertNotNull(secondTransferId);
+
+        assertNotEquals(
+                firstTransferId,
+                secondTransferId
+        );
+
+        List<TransferEntity> transfers =
+                transferRepository.findByFromAccount_Id(
+                        accountA.getId()
+                );
+
+        assertEquals(2, transfers.size());
+
+        List<Long> transferIds = transfers.stream()
+                .map(TransferEntity::getId)
+                .toList();
+
+        assertTrue(
+                transferIds.containsAll(
+                        List.of(
+                                firstTransferId,
+                                secondTransferId
+                        )
+                )
+        );
+
+        assertBalances(
+                new BigDecimal("3000000"),
+                new BigDecimal("3000000")
+        );
+
+        assertEquals(
+                2,
+                ledgerEntryRepository.findByTransferId(
+                        firstTransferId
+                ).size()
+        );
+
+        assertEquals(
+                2,
+                ledgerEntryRepository.findByTransferId(
+                        secondTransferId
+                ).size()
+        );
+
+        assertEquals(
+                1L,
+                countOutboxEvents(firstTransferId)
+        );
+
+        assertEquals(
+                1L,
+                countOutboxEvents(secondTransferId)
+        );
+
+        assertEquals(
+                2L,
+                countOutboxEventsForAccounts()
+        );
+
+        UUID firstEventId =
+                findOutboxEventId(firstTransferId);
+
+        UUID secondEventId =
+                findOutboxEventId(secondTransferId);
+
+        assertNotNull(firstEventId);
+        assertNotNull(secondEventId);
+
+        assertNotEquals(
+                firstEventId,
+                secondEventId
+        );
     }
 
     @Test
     void sameKeyAndSamePayload_shouldCreateOnlyOneTransfer() {
-        String suffix = UUID.randomUUID().toString().substring(0, 8);
-        String idempotencyKey = "abc123def456";
 
-        UserEntity sender = userRepository.save(
-                new UserEntity("Idempotency Sender", "idempotency-sender-" + suffix + "@test.com")
-        );
-        UserEntity receiver = userRepository.save(
-                new UserEntity("Idempotency Receiver", "idempotency-receiver-" + suffix + "@test.com")
-        );
+        CreateTransferRequest request =
+                createRequest(TRANSFER_AMOUNT);
 
-        AccountEntity accountA = accountRepository.save(
-                new AccountEntity(
-                        sender,
-                        "IDEMP-SENDER-" + suffix,
-                        new BigDecimal("5000000"),
-                        AccountStatus.ACTIVE
-                )
-        );
-        AccountEntity accountB = accountRepository.save(
-                new AccountEntity(
-                        receiver,
-                        "IDEMP-RECEIVER-" + suffix,
-                        new BigDecimal("1000000"),
-                        AccountStatus.ACTIVE
-                )
-        );
-
-        try {
-            SecurityContextHolder.getContext().setAuthentication(
-                    new UsernamePasswordAuthenticationToken(
-                            sender.getId().toString(),
-                            null,
-                            List.of(new SimpleGrantedAuthority("ROLE_USER"))
-                    )
-            );
-
-            CreateTransferRequest request = new CreateTransferRequest(
-                    accountA.getId(),
-                    accountB.getId(),
-                    new BigDecimal("1000000"),
-                    Currency.VND
-            );
-
-            TransferResponse firstResponse = idempotencyTransferService.create(request, idempotencyKey);
-            TransferResponse secondResponse = idempotencyTransferService.create(request, idempotencyKey);
-
-            assertEquals(firstResponse.id(), secondResponse.id());
-
-            List<TransferEntity> transfers = transferRepository.findByFromAccount_Id(accountA.getId());
-
-            assertEquals(1, transfers.size());
-            assertEquals(firstResponse.id(), transfers.get(0).getId());
-
-            IdempotencyRecordEntity record =
-                    idempotencyRecordRepository
-                            .findByUser_IdAndIdempotencyKey(
-                                    sender.getId(),
-                                    idempotencyKey
-                            )
-                            .orElseThrow();
-
-            assertEquals(firstResponse.id(), record.getTransfer().getId());
-            assertEquals(idempotencyKey, record.getIdempotencyKey());
-
-            BigDecimal balanceA = accountRepository
-                    .findById(accountA.getId())
-                    .orElseThrow()
-                    .getBalance();
-
-            BigDecimal balanceB = accountRepository
-                    .findById(accountB.getId())
-                    .orElseThrow()
-                    .getBalance();
-
-            assertEquals(
-                    0, new BigDecimal("4000000").compareTo(balanceA)
-            );
-
-            assertEquals(
-                    0, new BigDecimal("2000000").compareTo(balanceB)
-            );
-
-            assertEquals(
-                    0,
-                    new BigDecimal("6000000")
-                            .compareTo(balanceA.add(balanceB))
-            );
-
-            assertEquals(
-                    2,
-                    ledgerEntryRepository
-                            .findByTransferId(firstResponse.id())
-                            .size()
-            );
-        } finally {
-            SecurityContextHolder.clearContext();
-
-            idempotencyRecordRepository.findByUser_IdAndIdempotencyKey(
-                            sender.getId(),
-                            idempotencyKey
-                    )
-                    .ifPresent(idempotencyRecordRepository::delete);
-            List<TransferEntity> transfers = transferRepository.findByFromAccount_Id(accountA.getId());
-            for (TransferEntity transfer : transfers) {
-                ledgerEntryRepository.deleteAll(
-                        ledgerEntryRepository.findByTransferId(transfer.getId())
+        TransferResponse firstResponse =
+                idempotencyTransferService.create(
+                        request,
+                        IDEMPOTENCY_KEY
                 );
-            }
-            transferRepository.deleteAll(transfers);
-            accountRepository.deleteById(accountA.getId());
-            accountRepository.deleteById(accountB.getId());
-            userRepository.deleteById(sender.getId());
-            userRepository.deleteById(receiver.getId());
-        }
+
+        assertNotNull(firstResponse.id());
+
+        assertEquals(
+                1L,
+                countOutboxEvents(firstResponse.id())
+        );
+
+        assertEquals(
+                1L,
+                countOutboxEventsForAccounts()
+        );
+
+        UUID firstEventId =
+                findOutboxEventId(firstResponse.id());
+
+        assertNotNull(firstEventId);
+
+        TransferResponse secondResponse =
+                idempotencyTransferService.create(
+                        request,
+                        IDEMPOTENCY_KEY
+                );
+
+        assertEquals(
+                firstResponse.id(),
+                secondResponse.id()
+        );
+
+        List<TransferEntity> transfers =
+                transferRepository.findByFromAccount_Id(
+                        accountA.getId()
+                );
+
+        assertEquals(1, transfers.size());
+
+        assertEquals(
+                firstResponse.id(),
+                transfers.getFirst().getId()
+        );
+
+        assertIdempotencyRecord(firstResponse.id());
+
+        assertBalances(
+                new BigDecimal("4000000"),
+                new BigDecimal("2000000")
+        );
+
+        assertEquals(
+                2,
+                ledgerEntryRepository.findByTransferId(
+                        firstResponse.id()
+                ).size()
+        );
+
+        assertEquals(
+                1L,
+                countOutboxEvents(secondResponse.id())
+        );
+
+        assertEquals(
+                1L,
+                countOutboxEventsForAccounts()
+        );
+
+        UUID secondEventId =
+                findOutboxEventId(secondResponse.id());
+
+        assertEquals(
+                firstEventId,
+                secondEventId
+        );
     }
 
     @Test
     void sameKeyWithDifferentPayload_shouldThrowConflict() {
-        String suffix = UUID.randomUUID().toString().substring(0, 8);
-        String idempotencyKey = "abc123def456";
 
-        UserEntity sender = userRepository.save(
-                new UserEntity("Idempotency Sender", "idempotency-sender-" + suffix + "@test.com")
-        );
-        UserEntity receiver = userRepository.save(
-                new UserEntity("Idempotency Receiver", "idempotency-receiver-" + suffix + "@test.com")
+        CreateTransferRequest firstRequest =
+                createRequest(TRANSFER_AMOUNT);
+
+        CreateTransferRequest secondRequest =
+                createRequest(
+                        new BigDecimal("2000000")
+                );
+
+        TransferResponse firstResponse =
+                idempotencyTransferService.create(
+                        firstRequest,
+                        IDEMPOTENCY_KEY
+                );
+
+        assertNotNull(firstResponse.id());
+
+        assertEquals(
+                1L,
+                countOutboxEvents(firstResponse.id())
         );
 
-        AccountEntity accountA = accountRepository.save(
-                new AccountEntity(
-                        sender,
-                        "IDEMP-SENDER-" + suffix,
-                        new BigDecimal("5000000"),
-                        AccountStatus.ACTIVE
+        UUID firstEventId =
+                findOutboxEventId(firstResponse.id());
+
+        assertNotNull(firstEventId);
+
+        assertThrows(
+                IdempotencyConflictException.class,
+                () -> idempotencyTransferService.create(
+                        secondRequest,
+                        IDEMPOTENCY_KEY
                 )
         );
-        AccountEntity accountB = accountRepository.save(
-                new AccountEntity(
-                        receiver,
-                        "IDEMP-RECEIVER-" + suffix,
-                        new BigDecimal("1000000"),
-                        AccountStatus.ACTIVE
-                )
+
+        List<TransferEntity> transfers =
+                transferRepository.findByFromAccount_Id(
+                        accountA.getId()
+                );
+
+        assertEquals(1, transfers.size());
+
+        assertEquals(
+                firstResponse.id(),
+                transfers.getFirst().getId()
         );
 
-        try {
-            SecurityContextHolder.getContext().setAuthentication(
-                    new UsernamePasswordAuthenticationToken(
-                            sender.getId().toString(),
-                            null,
-                            List.of(new SimpleGrantedAuthority("ROLE_USER"))
+        assertBalances(
+                new BigDecimal("4000000"),
+                new BigDecimal("2000000")
+        );
+
+        assertIdempotencyRecord(firstResponse.id());
+
+        assertEquals(
+                2,
+                ledgerEntryRepository.findByTransferId(
+                        firstResponse.id()
+                ).size()
+        );
+
+        assertEquals(
+                1L,
+                countOutboxEvents(firstResponse.id())
+        );
+
+        assertEquals(
+                1L,
+                countOutboxEventsForAccounts()
+        );
+
+        assertEquals(
+                firstEventId,
+                findOutboxEventId(firstResponse.id())
+        );
+    }
+
+    private CreateTransferRequest createRequest(
+            BigDecimal amount
+    ) {
+        return new CreateTransferRequest(
+                accountA.getId(),
+                accountB.getId(),
+                amount,
+                Currency.VND
+        );
+    }
+
+    private void assertBalances(
+            BigDecimal expectedBalanceA,
+            BigDecimal expectedBalanceB
+    ) {
+
+        BigDecimal balanceA =
+                accountRepository.findById(
+                                accountA.getId()
+                        )
+                        .orElseThrow()
+                        .getBalance();
+
+        BigDecimal balanceB =
+                accountRepository.findById(
+                                accountB.getId()
+                        )
+                        .orElseThrow()
+                        .getBalance();
+
+        assertEquals(
+                0,
+                expectedBalanceA.compareTo(balanceA)
+        );
+
+        assertEquals(
+                0,
+                expectedBalanceB.compareTo(balanceB)
+        );
+
+        BigDecimal expectedTotal =
+                SENDER_INITIAL_BALANCE.add(
+                        RECEIVER_INITIAL_BALANCE
+                );
+
+        assertEquals(
+                0,
+                expectedTotal.compareTo(
+                        balanceA.add(balanceB)
+                )
+        );
+    }
+
+    private void assertIdempotencyRecord(Long transferId) {
+
+        IdempotencyRecordEntity record =
+                idempotencyRecordRepository
+                        .findByUser_IdAndIdempotencyKey(
+                                sender.getId(),
+                                IDEMPOTENCY_KEY
+                        )
+                        .orElseThrow();
+
+        assertEquals(
+                transferId,
+                record.getTransfer().getId()
+        );
+
+        assertEquals(
+                IDEMPOTENCY_KEY,
+                record.getIdempotencyKey()
+        );
+
+        Long recordCount = jdbcTemplate.queryForObject(
+                """
+                SELECT COUNT(*)
+                FROM idempotency_records
+                WHERE user_id = ?
+                  AND idempotency_key = ?
+                """,
+                Long.class,
+                sender.getId(),
+                IDEMPOTENCY_KEY
+        );
+
+        assertEquals(1L, recordCount);
+    }
+
+    private long countOutboxEvents(Long transferId) {
+
+        return jdbcTemplate.queryForObject(
+                """
+                SELECT COUNT(*)
+                FROM outbox_events
+                WHERE aggregate_id = ?
+                  AND aggregate_type = 'TRANSFER'
+                  AND event_type = 'TransferCompleted'
+                """,
+                Long.class,
+                transferId
+        );
+    }
+
+    private long countOutboxEventsForAccounts() {
+
+        return jdbcTemplate.queryForObject(
+                """
+                SELECT COUNT(*)
+                FROM outbox_events
+                WHERE aggregate_type = 'TRANSFER'
+                  AND event_type = 'TransferCompleted'
+                  AND payload ->> 'fromAccountId' = ?
+                  AND payload ->> 'toAccountId' = ?
+                """,
+                Long.class,
+                accountA.getId().toString(),
+                accountB.getId().toString()
+        );
+    }
+
+    private UUID findOutboxEventId(Long transferId) {
+
+        return jdbcTemplate.queryForObject(
+                """
+                SELECT id
+                FROM outbox_events
+                WHERE aggregate_id = ?
+                  AND aggregate_type = 'TRANSFER'
+                  AND event_type = 'TransferCompleted'
+                """,
+                UUID.class,
+                transferId
+        );
+    }
+
+    @AfterEach
+    void cleanUp() {
+
+        SecurityContextHolder.clearContext();
+
+        if (sender != null) {
+
+            idempotencyRecordRepository
+                    .findByUser_IdAndIdempotencyKey(
+                            sender.getId(),
+                            IDEMPOTENCY_KEY
                     )
-            );
+                    .ifPresent(
+                            idempotencyRecordRepository::delete
+                    );
+        }
 
-            CreateTransferRequest firstRequest = new CreateTransferRequest(
+        if (accountA != null && accountB != null) {
+
+            jdbcTemplate.update(
+                    """
+                    DELETE FROM outbox_events
+                    WHERE aggregate_type = 'TRANSFER'
+                      AND (
+                          aggregate_id IN (
+                              SELECT id
+                              FROM transfers
+                              WHERE from_account_id = ?
+                          )
+                          OR (
+                              payload ->> 'fromAccountId' = ?
+                              AND payload ->> 'toAccountId' = ?
+                          )
+                      )
+                    """,
                     accountA.getId(),
-                    accountB.getId(),
-                    new BigDecimal("1000000"),
-                    Currency.VND
+                    accountA.getId().toString(),
+                    accountB.getId().toString()
             );
-            CreateTransferRequest secondRequest = new CreateTransferRequest(
-                    accountA.getId(),
-                    accountB.getId(),
-                    new BigDecimal("2000000"),
-                    Currency.VND
-            );
+        }
 
-            TransferResponse firstResponse = idempotencyTransferService.create(firstRequest, idempotencyKey);
-
-            assertThrows(IdempotencyConflictException.class, () ->
-                    idempotencyTransferService.create(secondRequest, idempotencyKey));
+        if (accountA != null) {
 
             List<TransferEntity> transfers =
-                    transferRepository.findByFromAccount_Id(accountA.getId());
+                    transferRepository.findByFromAccount_Id(
+                            accountA.getId()
+                    );
 
-            assertEquals(1, transfers.size());
-            assertEquals(firstResponse.id(), transfers.get(0).getId());
-
-            BigDecimal balanceA = accountRepository.findById(accountA.getId())
-                    .orElseThrow().getBalance();
-            BigDecimal balanceB = accountRepository.findById(accountB.getId())
-                    .orElseThrow().getBalance();
-
-            assertEquals(0, balanceA.compareTo(new BigDecimal("4000000")));
-            assertEquals(0, balanceB.compareTo(new BigDecimal("2000000")));
-            assertEquals(0, new BigDecimal("6000000")
-                    .compareTo(balanceA.add(balanceB)));
-
-            IdempotencyRecordEntity record =
-                    idempotencyRecordRepository
-                            .findByUser_IdAndIdempotencyKey(
-                                    sender.getId(),
-                                    idempotencyKey
-                            )
-                            .orElseThrow();
-
-            assertEquals(firstResponse.id(), record.getTransfer().getId());
-            assertEquals(idempotencyKey, record.getIdempotencyKey());
-
-            assertEquals(2,
-                    ledgerEntryRepository
-                            .findByTransferId(firstResponse.id()).size());
-        } finally {
-            SecurityContextHolder.clearContext();
-
-            idempotencyRecordRepository.findByUser_IdAndIdempotencyKey(
-                            sender.getId(),
-                            idempotencyKey
-                    )
-                    .ifPresent(idempotencyRecordRepository::delete);
-            List<TransferEntity> transfers = transferRepository.findByFromAccount_Id(accountA.getId());
             for (TransferEntity transfer : transfers) {
+
                 ledgerEntryRepository.deleteAll(
-                        ledgerEntryRepository.findByTransferId(transfer.getId())
+                        ledgerEntryRepository.findByTransferId(
+                                transfer.getId()
+                        )
                 );
             }
+
             transferRepository.deleteAll(transfers);
-            accountRepository.deleteById(accountA.getId());
-            accountRepository.deleteById(accountB.getId());
-            userRepository.deleteById(sender.getId());
-            userRepository.deleteById(receiver.getId());
+
+            accountRepository.deleteById(
+                    accountA.getId()
+            );
+        }
+
+        if (accountB != null) {
+
+            accountRepository.deleteById(
+                    accountB.getId()
+            );
+        }
+
+        if (sender != null) {
+
+            userRepository.deleteById(
+                    sender.getId()
+            );
+        }
+
+        if (receiver != null) {
+
+            userRepository.deleteById(
+                    receiver.getId()
+            );
         }
     }
 }

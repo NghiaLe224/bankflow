@@ -35,7 +35,6 @@ public class TransferController implements TransferApi {
     @PostMapping
     public ResponseEntity<TransferResponse> createTransfer(
             @RequestBody CreateTransferRequest request,
-
             @RequestHeader("Idempotency-Key")
             String idempotencyKey
     ) {

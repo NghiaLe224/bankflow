@@ -6,11 +6,13 @@ import com.bankflow.account.repository.AccountRepository;
 import com.bankflow.common.dto.PageResponse;
 import com.bankflow.common.exception.*;
 import com.bankflow.ledger.service.LedgerService;
+import com.bankflow.outbox.service.OutboxService;
 import com.bankflow.security.CurrentUserService;
 import com.bankflow.transfer.dto.CreateTransferRequest;
 import com.bankflow.transfer.dto.TransferResponse;
 import com.bankflow.transfer.entity.TransferEntity;
 import com.bankflow.transfer.enums.TransferStatus;
+import com.bankflow.transfer.event.TransferCompletedEvent;
 import com.bankflow.transfer.mapper.TransferMapper;
 import com.bankflow.transfer.repository.TransferRepository;
 import com.bankflow.transfer.security.TransferAuthorizationPolicy;
@@ -35,6 +37,7 @@ public class TransferService {
     private final LedgerService ledgerService;
     private final CurrentUserService currentUserService;
     private final TransferAuthorizationPolicy transferAuthorizationPolicy;
+    private final OutboxService outboxService;
 
     public TransferService(TransferRepository transferRepository,
                            EntityManager entityManager,
@@ -42,7 +45,8 @@ public class TransferService {
                            TransferMapper transferMapper,
                            LedgerService ledgerService,
                            CurrentUserService currentUserService,
-                           TransferAuthorizationPolicy transferAuthorizationPolicy
+                           TransferAuthorizationPolicy transferAuthorizationPolicy,
+                           OutboxService outboxService
     ) {
         this.transferRepository = transferRepository;
         this.entityManager = entityManager;
@@ -51,6 +55,7 @@ public class TransferService {
         this.ledgerService = ledgerService;
         this.currentUserService = currentUserService;
         this.transferAuthorizationPolicy = transferAuthorizationPolicy;
+        this.outboxService = outboxService;
     }
 
     @Transactional
@@ -107,6 +112,21 @@ public class TransferService {
 
         entityManager.flush();
         entityManager.refresh(savedTransfer);
+
+        TransferCompletedEvent eventPayload = new TransferCompletedEvent(
+                savedTransfer.getId(),
+                savedTransfer.getFromAccount().getId(),
+                savedTransfer.getToAccount().getId(),
+                savedTransfer.getAmount(),
+                savedTransfer.getCurrency()
+        );
+
+        outboxService.enqueue(
+                savedTransfer.getId(),
+                "TRANSFER",
+                "TransferCompleted",
+                eventPayload
+        );
 
         return transferMapper.toResponse(savedTransfer);
     }
