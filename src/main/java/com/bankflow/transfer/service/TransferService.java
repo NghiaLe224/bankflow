@@ -3,10 +3,14 @@ package com.bankflow.transfer.service;
 import com.bankflow.account.entity.AccountEntity;
 import com.bankflow.account.enums.AccountStatus;
 import com.bankflow.account.repository.AccountRepository;
+import com.bankflow.audit.service.AuditService;
 import com.bankflow.common.dto.PageResponse;
 import com.bankflow.common.exception.*;
 import com.bankflow.ledger.service.LedgerService;
 import com.bankflow.outbox.service.OutboxService;
+import com.bankflow.risk.model.RiskAssessment;
+import com.bankflow.risk.model.TransferRiskContext;
+import com.bankflow.risk.service.RiskAssessmentService;
 import com.bankflow.security.CurrentUserService;
 import com.bankflow.transfer.dto.CreateTransferRequest;
 import com.bankflow.transfer.dto.TransferResponse;
@@ -26,6 +30,7 @@ import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
 @Service
@@ -38,6 +43,8 @@ public class TransferService {
     private final CurrentUserService currentUserService;
     private final TransferAuthorizationPolicy transferAuthorizationPolicy;
     private final OutboxService outboxService;
+    private final AuditService auditService;
+    private final RiskAssessmentService riskAssessmentService;
 
     public TransferService(TransferRepository transferRepository,
                            EntityManager entityManager,
@@ -46,7 +53,9 @@ public class TransferService {
                            LedgerService ledgerService,
                            CurrentUserService currentUserService,
                            TransferAuthorizationPolicy transferAuthorizationPolicy,
-                           OutboxService outboxService
+                           OutboxService outboxService,
+                           AuditService auditService,
+                           RiskAssessmentService riskAssessmentService
     ) {
         this.transferRepository = transferRepository;
         this.entityManager = entityManager;
@@ -56,6 +65,8 @@ public class TransferService {
         this.currentUserService = currentUserService;
         this.transferAuthorizationPolicy = transferAuthorizationPolicy;
         this.outboxService = outboxService;
+        this.auditService = auditService;
+        this.riskAssessmentService = riskAssessmentService;
     }
 
     @Transactional
@@ -104,8 +115,21 @@ public class TransferService {
 
         TransferEntity savedTransfer = transferRepository.saveAndFlush(transfer);
 
+        //capture balance for risk assessment
+        BigDecimal balanceBeforeTransfer = fromAccount.getBalance();
+
         fromAccount.debit(savedTransfer.getAmount());
         toAccount.credit(savedTransfer.getAmount());
+
+        //construct risk context
+        TransferRiskContext riskContext = new TransferRiskContext(
+                savedTransfer.getAmount(),
+                savedTransfer.getCurrency().name(),
+                balanceBeforeTransfer
+        );
+
+        //evaluate risk
+        RiskAssessment riskAssessment = riskAssessmentService.assess(riskContext);
 
         ledgerService.createBalancedEntries(savedTransfer);
         savedTransfer.markCompleted();
@@ -127,6 +151,24 @@ public class TransferService {
                 "TransferCompleted",
                 eventPayload
         );
+
+        auditService.recordTransferCompleted(
+                currentUserService.getCurrentUserId(),
+                savedTransfer.getId(),
+                savedTransfer.getFromAccount().getId(),
+                savedTransfer.getToAccount().getId(),
+                savedTransfer.getAmount(),
+                savedTransfer.getCurrency().name());
+
+        //record risk flag
+        if(riskAssessment.isSuspicious()) {
+            auditService.recordTransferRiskFlagged(
+                    currentUserService.getCurrentUserId(),
+                    savedTransfer.getId(),
+                    riskContext,
+                    riskAssessment
+            );
+        }
 
         return transferMapper.toResponse(savedTransfer);
     }
