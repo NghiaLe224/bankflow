@@ -31,4 +31,29 @@ public class KafkaTopicConfig {
                 )
                 .build();
     }
+
+    @Bean
+    public NewTopic transferEventsDltTopic(
+            @Value("${bankflow.messaging.transfer-dlt-topic}")
+            String topic,
+
+            @Value("${bankflow.messaging.partitions}")
+            int partitions,
+
+            @Value("${bankflow.messaging.replication-factor}")
+            int replicationFactor,
+
+            @Value("${bankflow.messaging.min-insync-replicas}")
+            int minInsyncReplicas
+    ) {
+        return TopicBuilder
+                .name(topic)
+                .partitions(partitions)
+                .replicas(replicationFactor)
+                .config(
+                        TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG,
+                        String.valueOf(minInsyncReplicas)
+                )
+                .build();
+    }
 }

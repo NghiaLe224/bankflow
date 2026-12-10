@@ -12,7 +12,7 @@ create table transfer_notifications(
     transfer_id bigint not null,
     recipient_account_id bigint not null,
     message varchar(255) not null,
-    created_at timestamptz not null default now(),
+    processed_at timestamptz not null default now(),
 
     CONSTRAINT uq_transfer_notification_event
         UNIQUE (source_event_id),

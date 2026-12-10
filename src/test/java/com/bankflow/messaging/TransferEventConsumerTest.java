@@ -1,6 +1,7 @@
-
 package com.bankflow.messaging;
 
+import com.bankflow.common.exception.InvalidEventException;
+import com.bankflow.messaging.service.TransferEventProcessingService;
 import com.bankflow.transfer.event.TransferCompletedEvent;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -10,12 +11,12 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.core.JacksonException;
-import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.math.BigDecimal;
 import java.time.format.DateTimeParseException;
+import java.util.UUID;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -41,13 +42,23 @@ class TransferEventConsumerTest {
 
     private ObjectMapper objectMapper;
 
+    private TransferEventProcessingService processingService;
+
     private TransferEventConsumer consumer;
 
     @BeforeEach
     void setUp() {
+
         objectMapper = JsonMapper.builder().build();
 
-        consumer = new TransferEventConsumer(objectMapper);
+        processingService = mock(
+                TransferEventProcessingService.class
+        );
+
+        consumer = new TransferEventConsumer(
+                objectMapper,
+                processingService
+        );
     }
 
     // ==========================================
@@ -57,9 +68,24 @@ class TransferEventConsumerTest {
     @Test
     void consume_shouldAcceptValidMessage() {
 
+        when(processingService.process(any(), any()))
+                .thenReturn(true);
+
         assertDoesNotThrow(
                 () -> consumer.consume(validMessage())
         );
+
+        verify(processingService, times(1))
+                .process(
+                        argThat(envelope ->
+                                UUID.fromString(EVENT_ID)
+                                        .equals(envelope.eventId())
+                        ),
+                        argThat(event ->
+                                Long.valueOf(101L)
+                                        .equals(event.transferId())
+                        )
+                );
     }
 
     @Test
@@ -67,43 +93,73 @@ class TransferEventConsumerTest {
 
         String amount = "12345678901234567.89";
 
-        ObjectMapper spyMapper = spy(objectMapper);
-
-        TransferEventConsumer precisionConsumer =
-                new TransferEventConsumer(spyMapper);
-
-        doAnswer(invocation -> {
-
-            TransferCompletedEvent event =
-                    (TransferCompletedEvent)
-                            invocation.callRealMethod();
-
-            assertNotNull(event);
-
-            assertEquals(
-                    0,
-                    new BigDecimal(amount)
-                            .compareTo(event.amount())
-            );
-
-            return event;
-
-        }).when(spyMapper).treeToValue(
-                any(JsonNode.class),
-                eq(TransferCompletedEvent.class)
-        );
-
         String message = validMessage()
                 .replace("500000.50", amount);
 
+        when(processingService.process(any(), any()))
+                .thenReturn(true);
+
         assertDoesNotThrow(
-                () -> precisionConsumer.consume(message)
+                () -> consumer.consume(message)
         );
 
-        verify(spyMapper).treeToValue(
-                any(JsonNode.class),
-                eq(TransferCompletedEvent.class)
+        verify(processingService, times(1))
+                .process(
+                        any(EventEnvelope.class),
+                        argThat(event ->
+                                event.amount() != null
+                                        && new BigDecimal(amount)
+                                        .compareTo(event.amount()) == 0
+                        )
+                );
+    }
+
+    // ==========================================
+    // Duplicate Event
+    // ==========================================
+
+    @Test
+    void consume_shouldSkipDuplicateEventWithoutException() {
+
+        when(processingService.process(any(), any()))
+                .thenReturn(false);
+
+        assertDoesNotThrow(
+                () -> consumer.consume(validMessage())
         );
+
+        verify(processingService, times(1))
+                .process(
+                        any(EventEnvelope.class),
+                        any(TransferCompletedEvent.class)
+                );
+    }
+
+    // ==========================================
+    // Processing Failure
+    // ==========================================
+
+    @Test
+    void consume_shouldPropagateProcessingFailure() {
+
+        RuntimeException failure =
+                new RuntimeException("Database unavailable");
+
+        when(processingService.process(any(), any()))
+                .thenThrow(failure);
+
+        RuntimeException exception = assertThrows(
+                RuntimeException.class,
+                () -> consumer.consume(validMessage())
+        );
+
+        assertSame(failure, exception);
+
+        verify(processingService, times(1))
+                .process(
+                        any(EventEnvelope.class),
+                        any(TransferCompletedEvent.class)
+                );
     }
 
     // ==========================================
@@ -115,9 +171,9 @@ class TransferEventConsumerTest {
     @ValueSource(strings = {"   "})
     void consume_shouldRejectBlankMessage(String message) {
 
-        IllegalArgumentException exception =
+        InvalidEventException exception =
                 assertThrows(
-                        IllegalArgumentException.class,
+                        InvalidEventException.class,
                         () -> consumer.consume(message)
                 );
 
@@ -125,6 +181,8 @@ class TransferEventConsumerTest {
                 "Message must not be blank",
                 exception.getMessage()
         );
+
+        verifyNoInteractions(processingService);
     }
 
     // ==========================================
@@ -133,36 +191,59 @@ class TransferEventConsumerTest {
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("invalidJsonMessages")
-    void consume_shouldPropagateDeserializationFailure(
+    void consume_shouldWrapDeserializationFailure(
             String scenario,
-            String message
+            String message,
+            String expectedError
     ) {
-        assertThrows(
-                JacksonException.class,
-                () -> consumer.consume(message)
+
+        InvalidEventException exception =
+                assertThrows(
+                        InvalidEventException.class,
+                        () -> consumer.consume(message)
+                );
+
+        assertEquals(
+                expectedError,
+                exception.getMessage()
         );
+
+        assertInstanceOf(
+                JacksonException.class,
+                exception.getCause()
+        );
+
+        verifyNoInteractions(processingService);
     }
 
     private static Stream<Arguments> invalidJsonMessages() {
 
         return Stream.of(
+
                 Arguments.of(
                         "Malformed JSON",
-                        "{invalid-json"
+                        "{invalid-json",
+                        "Could not deserialize event envelope"
                 ),
+
                 Arguments.of(
                         "Trailing JSON tokens",
-                        validMessage() + " {}"
+                        validMessage() + " {}",
+                        "Could not deserialize event envelope"
                 ),
+
                 Arguments.of(
                         "Invalid UUID",
                         validMessage()
-                                .replace(EVENT_ID, "not-a-uuid")
+                                .replace(EVENT_ID, "not-a-uuid"),
+                        "Could not deserialize event envelope"
                 ),
+
                 Arguments.of(
                         "Unsupported currency",
                         validMessage()
-                                .replace("\"VND\"", "\"INVALID\"")
+                                .replace("\"VND\"", "\"INVALID\""),
+                        "Could not deserialize payload"
                 )
         );
     }
@@ -178,9 +259,10 @@ class TransferEventConsumerTest {
             String message,
             String expectedError
     ) {
-        IllegalArgumentException exception =
+
+        InvalidEventException exception =
                 assertThrows(
-                        IllegalArgumentException.class,
+                        InvalidEventException.class,
                         () -> consumer.consume(message)
                 );
 
@@ -188,6 +270,8 @@ class TransferEventConsumerTest {
                 expectedError,
                 exception.getMessage()
         );
+
+        verifyNoInteractions(processingService);
     }
 
     private static Stream<Arguments> invalidContractMessages() {
@@ -196,7 +280,9 @@ class TransferEventConsumerTest {
 
         return Stream.of(
 
-                // Envelope validation
+                // ==================================
+                // Envelope Validation
+                // ==================================
 
                 Arguments.of(
                         "Null envelope",
@@ -279,7 +365,9 @@ class TransferEventConsumerTest {
                         "Payload must be a JSON object"
                 ),
 
-                // Payload validation
+                // ==================================
+                // Payload Validation
+                // ==================================
 
                 Arguments.of(
                         "Mismatched transfer ID",
@@ -373,16 +461,33 @@ class TransferEventConsumerTest {
         );
     }
 
+    // ==========================================
+    // Timestamp Validation
+    // ==========================================
+
     @Test
     void consume_shouldRejectInvalidTimestamp() {
 
         String message = validMessage()
                 .replace(CREATED_AT, "invalid-timestamp");
 
-        assertThrows(
-                DateTimeParseException.class,
-                () -> consumer.consume(message)
+        InvalidEventException exception =
+                assertThrows(
+                        InvalidEventException.class,
+                        () -> consumer.consume(message)
+                );
+
+        assertEquals(
+                "Invalid createdAt timestamp",
+                exception.getMessage()
         );
+
+        assertInstanceOf(
+                DateTimeParseException.class,
+                exception.getCause()
+        );
+
+        verifyNoInteractions(processingService);
     }
 
     // ==========================================
